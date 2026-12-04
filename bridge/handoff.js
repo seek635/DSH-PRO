@@ -5,8 +5,11 @@
 
 const fs = require('fs');
 const path = require('path');
+const { randomUUID } = require('crypto');
 const { spawn, spawnSync } = require('child_process');
-const { ToolError } = require('./guard');
+const { ToolError, resolveWorkspace } = require('./guard');
+const { statePath, writeState, readState } = require('./state');
+const { readFinalEvent } = require('./headless-output');
 
 const STDOUT_MAX = 256 * 1024;   // stdout 内存上限，超限落盘
 const STDERR_MAX = 256 * 1024;
@@ -65,15 +68,7 @@ function slugify(text, fallback) {
   return s || fallback;
 }
 
-function tsCompact(d) {
-  return d.toISOString().replace(/[:.]/g, '-').slice(0, 19);
-}
-
-function stateDir(workspace) {
-  return path.join(workspace, '.dsh-pro');
-}
-
-function writeStatus(workspace, run) {
+function writeStatus(config, run) {
   const lines = [
     '# DSH PRO agent-status',
     '',
@@ -88,12 +83,12 @@ function writeStatus(workspace, run) {
     run.note ? `- note: ${run.note}` : null,
     '',
   ].filter((x) => x !== null);
-  fs.writeFileSync(path.join(stateDir(workspace), 'agent-status.md'), lines.join('\n'), 'utf8');
+  writeState(config, run.workspace, 'agent-status.md', lines.join('\n'));
 }
 
-function appendLog(workspace, obj) {
+function appendLog(config, workspace, obj) {
   try {
-    fs.appendFileSync(path.join(stateDir(workspace), 'execution-log.jsonl'), JSON.stringify(obj) + '\n', 'utf8');
+    fs.appendFileSync(statePath(config, workspace, 'execution-log.jsonl'), JSON.stringify(obj) + '\n', 'utf8');
   } catch {}
 }
 
@@ -105,13 +100,29 @@ class HandoffManager {
     this.config = config;
     this.runs = new Map(); // runId -> run（内存真源；完成后持久化到 runs/<runId>.json）
     this.current = null;   // 串行：同时最多 1 个，忙时 E_BUSY
-    this.persistIndex = this.config.allowedRoots.map((r) => path.join(r, '.dsh-pro', 'runs'));
+  }
+
+  assertIdle() {
+    if (this.current) throw new ToolError('E_BUSY', '已有 handoff 正在执行（串行队列），请稍后再试');
+    for (const workspace of this.config.allowedRoots) {
+      let active;
+      try { active = readState(this.config, workspace, 'active-run.json', 1024); } catch { continue; }
+      if (!Number.isInteger(active?.pid) || active.pid <= 0 || active.pid > 0x7fffffff) continue;
+      let alive = false;
+      try {
+        process.kill(active.pid, 0);
+        alive = true;
+      } catch (err) { alive = err.code !== 'ESRCH'; }
+      if (alive) throw new ToolError('E_BUSY', '上次桥接运行的 dsh 进程仍在执行。请等该进程退出后重试。');
+    }
   }
 
   /** 启动一次 handoff（同步返回 runId，异步执行）。 */
-  start({ workspace, planText, taskNote, timeoutMs }) {
-    if (this.current) {
-      throw new ToolError('E_BUSY', '已有 handoff 正在执行（串行队列），请稍后再试');
+  start({ workspace, planText, taskNote, timeoutMs, conversationRunId }) {
+    this.assertIdle();
+    workspace = resolveWorkspace(this.config, workspace);
+    if (typeof planText !== 'string' || !planText.trim()) {
+      throw new ToolError('E_ARGS_INVALID', 'planText 必须为非空字符串');
     }
     const t = Math.min(
       Math.max(30000, Number(timeoutMs) || this.config.handoffTimeoutMs),
@@ -121,28 +132,22 @@ class HandoffManager {
     if (!probe.binFound) {
       throw new ToolError(
         'E_INTERNAL',
-        `dsh 运行时未找到（bin/node）。probe=${JSON.stringify(probe)}。请确认 DeepSeek Harness 桌面版已安装，或在 config.json 配置 dshBin。`
+        '未找到 dsh 运行时。请检查 DeepSeek Harness 安装或 config.json 中的 dshBin。'
       );
     }
 
-    const runId = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
-    const sd = stateDir(workspace);
-    fs.mkdirSync(path.join(sd, 'plans'), { recursive: true });
-    fs.mkdirSync(path.join(sd, 'outputs'), { recursive: true });
-    fs.mkdirSync(path.join(sd, 'runs'), { recursive: true });
-
-    const stamp = tsCompact(new Date());
-    const planName = `${stamp}-${slugify(taskNote, 'plan')}.md`;
-    const planAbs = path.join(sd, 'plans', planName);
-    fs.writeFileSync(planAbs, planText, 'utf8');
-    // current-plan.md 为最近一次计划的指针副本
-    fs.writeFileSync(path.join(sd, 'current-plan.md'), planText, 'utf8');
+    const runId = conversationRunId || randomUUID();
+    const finalOnly = Boolean(conversationRunId);
+    if (finalOnly && this.get(runId, workspace)) throw new ToolError('E_BUSY', '此任务已经启动');
+    const planName = `${runId}-${slugify(taskNote, 'plan')}.md`;
+    writeState(this.config, workspace, `plans/${planName}`, planText);
+    if (!finalOnly) writeState(this.config, workspace, 'current-plan.md', planText);
 
     const run = {
       runId,
       workspace,
+      finalOnly,
       planFileRel: `.dsh-pro/plans/${planName}`,
-      planAbs,
       status: 'running',
       startedAt: new Date().toISOString(),
       timeoutMs: t,
@@ -156,18 +161,19 @@ class HandoffManager {
       note: taskNote || '',
       child: null,
     };
+    writeStatus(this.config, run);
+    this.persist(run);
+    writeState(this.config, workspace, 'active-run.json', JSON.stringify({ runId, pid: null }));
     this.runs.set(runId, run);
     this.current = run;
-    this.persist(run);
-    writeStatus(workspace, run);
-    appendLog(workspace, { ts: run.startedAt, event: 'start', runId, planFile: run.planFileRel, timeoutMs: t });
+    appendLog(this.config, workspace, { ts: run.startedAt, event: 'start', runId, planFile: run.planFileRel, timeoutMs: t });
 
     // 任务文本：让 dsh 读取计划文件并执行（CWD=workspace 即工作区根）
     const taskText =
       `读取计划文件 ${run.planFileRel.replace(/\\/g, '/')} 并完整执行其中的步骤。` +
       `当前目录就是工作区根目录。` +
       (taskNote ? `任务备注：${taskNote}。` : '') +
-      `完成后输出：变更文件清单与每处变更的简述。`;
+      (finalOnly ? '完成后给出面向用户的最终答复。' : '完成后输出：变更文件清单与每处变更的简述。');
 
     const { bin, node: nodeExec } = probe;
     let child;
@@ -176,7 +182,9 @@ class HandoffManager {
       // （如 HiSpark 的 D:\HiSpark_Studio\temp），故给 dsh 子进程单独覆盖到系统临时目录，
       // 避免 "Windows ACL temp root must be outside the workspace"
       const env = { ...nodeExec.env, TMP: require('os').tmpdir(), TEMP: require('os').tmpdir() };
-      child = spawn(nodeExec.cmd, [bin, '--profile', 'headless', taskText], {
+      const args = [bin, '--profile', 'headless'];
+      if (finalOnly) args.push('--json');
+      child = spawn(nodeExec.cmd, [...args, taskText], {
         cwd: workspace,
         env,
         windowsHide: true,
@@ -190,10 +198,22 @@ class HandoffManager {
       throw new ToolError('E_INTERNAL', `dsh 启动失败：${err.message}`);
     }
     run.child = child;
+    run.pid = child.pid;
+    let trackingFailed = false;
+    if (child.pid) {
+      try {
+        writeState(this.config, workspace, 'active-run.json', JSON.stringify({ runId, pid: child.pid }));
+      } catch {
+        run.note = '任务状态无法落盘，已请求停止进程。';
+        trackingFailed = true;
+      }
+    }
 
+    const finalOutput = finalOnly ? readFinalEvent() : null;
     let stdoutBuf = Buffer.alloc(0);
     let stderrBuf = Buffer.alloc(0);
     child.stdout.on('data', (c) => {
+      if (finalOutput) finalOutput.push(c);
       if (stdoutBuf.length < STDOUT_MAX) {
         stdoutBuf = Buffer.concat([stdoutBuf, c]);
         if (stdoutBuf.length > STDOUT_MAX) {
@@ -204,7 +224,7 @@ class HandoffManager {
         run.stdoutTruncated = true;
       }
       // 实时尾部：仅供扩展面板显示进度，不回传给模型（防误读半截输出）
-      run.stdoutLive = stdoutBuf.toString('utf8').slice(-1500);
+      if (!finalOnly) run.stdoutLive = stdoutBuf.toString('utf8').slice(-1500);
     });
     child.stderr.on('data', (c) => {
       if (stderrBuf.length < STDERR_MAX) {
@@ -222,21 +242,24 @@ class HandoffManager {
 
     child.on('error', (err) => {
       run.note = `进程错误：${err.message}`;
-      if (run.status === 'running') this.finish(run, -1, stdoutBuf, stderrBuf);
     });
     child.on('close', (code) => {
-      // 超时/取消路径已预置状态，finish 内会保留
+      if (code === 0 && run.status === 'running' && finalOutput) run.answer = finalOutput.finish();
       this.finish(run, code, stdoutBuf, stderrBuf);
     });
+    if (trackingFailed) this.kill(run, 'failed');
 
     return { runId, planFile: run.planFileRel, status: run.status, timeoutMs: t };
   }
 
   kill(run, statusAfter) {
-    try {
-      spawnSync('taskkill', ['/PID', String(run.child.pid), '/T', '/F'], { windowsHide: true });
-    } catch {}
-    run.status = statusAfter; // 'timeout' | 'cancelled'
+    run.stopReason = statusAfter;
+    run.status = 'cancelling';
+    if (run.child.pid) {
+      const killed = process.platform === 'win32' &&
+        spawnSync('taskkill', ['/PID', String(run.child.pid), '/T', '/F'], { windowsHide: true, timeout: 5000 }).status === 0;
+      if (!killed) run.child.kill('SIGKILL');
+    }
   }
 
   finish(run, code, stdoutBuf, stderrBuf) {
@@ -244,23 +267,25 @@ class HandoffManager {
     run._finished = true;
     clearTimeout(run.timer);
     run.exitCode = code;
-    run.status = run.status === 'timeout' || run.status === 'cancelled' ? run.status : code === 0 ? 'done' : 'failed';
+    run.status = run.stopReason || (code === 0 ? 'done' : 'failed');
+    if (run.status === 'done' && run.finalOnly && !run.answer) {
+      run.status = 'failed';
+      run.note = 'dsh 未返回有效的最终答复。请检查运行时是否支持 headless --json。';
+    }
     run.finishedAt = new Date().toISOString();
     run.durationMs = Date.parse(run.finishedAt) - Date.parse(run.startedAt);
-    run.stdout = stdoutBuf.toString('utf8');
+    if (!run.finalOnly) run.stdout = stdoutBuf.toString('utf8');
 
-    const outsDir = path.join(stateDir(run.workspace), 'outputs');
     try {
-      const stamp = tsCompact(new Date());
-      if (run.stdoutTruncated || run.stdout.length > 64 * 1024) {
-        const f = path.join(outsDir, `${stamp}-stdout.txt`);
-        fs.writeFileSync(f, stdoutBuf, 'utf8');
-        run.stdoutFile = `.dsh-pro/outputs/${stamp}-stdout.txt`;
+      if (run.finalOnly || run.stdoutTruncated || stdoutBuf.length > 64 * 1024) {
+        const output = `outputs/${run.runId}-stdout.txt`;
+        writeState(this.config, run.workspace, output, stdoutBuf);
+        run.stdoutFile = '.dsh-pro/' + output;
       }
       if (stderrBuf.length > 0) {
-        const f = path.join(outsDir, `${stamp}-stderr.txt`);
-        fs.writeFileSync(f, stderrBuf, 'utf8');
-        run.stderrFile = `.dsh-pro/outputs/${stamp}-stderr.txt`;
+        const output = `outputs/${run.runId}-stderr.txt`;
+        writeState(this.config, run.workspace, output, stderrBuf);
+        run.stderrFile = '.dsh-pro/' + output;
         run.stderrLines = stderrBuf.toString('utf8').split('\n').filter(Boolean).length;
       }
     } catch {}
@@ -269,10 +294,16 @@ class HandoffManager {
 
   finalize(run) {
     run.child = null;
-    this.current = null;
-    this.persist(run);
-    writeStatus(run.workspace, run);
-    appendLog(run.workspace, {
+    if (this.current === run) this.current = null;
+    try {
+      this.persist(run);
+      writeStatus(this.config, run);
+      const active = readState(this.config, run.workspace, 'active-run.json', 1024);
+      if (active?.runId === run.runId) writeState(this.config, run.workspace, 'active-run.json', '{}');
+    } catch (err) {
+      console.error('[DSH PRO] 保存运行状态失败:', err.message);
+    }
+    appendLog(this.config, run.workspace, {
       ts: run.finishedAt || new Date().toISOString(),
       event: 'end',
       runId: run.runId,
@@ -285,29 +316,32 @@ class HandoffManager {
   }
 
   persist(run) {
-    try {
-      const data = { ...run, child: undefined, timer: undefined };
-      delete data.child;
-      delete data.timer;
-      delete data.stdoutLive; // 瞬态进度，不持久化
-      fs.writeFileSync(path.join(stateDir(run.workspace), 'runs', `${run.runId}.json`), JSON.stringify(data, null, 2), 'utf8');
-    } catch {}
+    const { child, timer, stdoutLive, ...data } = run;
+    writeState(this.config, run.workspace, `runs/${run.runId}.json`, JSON.stringify(data, null, 2));
   }
 
   /** 查询：内存优先，桥接重启后回退读各 workspace 的 runs/<runId>.json。 */
-  get(runId) {
+  get(runId, workspace) {
+    if (typeof runId !== 'string' || !/^[A-Za-z0-9-]{1,80}$/.test(runId)) return null;
     const mem = this.runs.get(runId);
-    if (mem) return this.serialize(mem);
-    for (const dir of this.persistIndex) {
-      const f = path.join(dir, `${runId}.json`);
+    if (mem) return !workspace || mem.workspace === workspace ? this.serialize(mem) : null;
+    for (const root of workspace ? [workspace] : this.config.allowedRoots) {
       try {
-        if (fs.existsSync(f)) return JSON.parse(fs.readFileSync(f, 'utf8'));
+        const saved = readState(this.config, root, `runs/${runId}.json`);
+        if (!saved) continue;
+        if (saved.status === 'running' || saved.status === 'cancelling') saved.status = 'interrupted';
+        return this.serialize(saved);
       } catch {}
     }
     return null;
   }
 
   serialize(run) {
+    if (run.finalOnly) {
+      const out = { runId: run.runId, status: run.status, timeoutMs: run.timeoutMs, durationMs: run.durationMs };
+      if (run.status === 'done') out.answer = run.answer;
+      return out;
+    }
     const out = {
       runId: run.runId,
       status: run.status,
@@ -341,13 +375,9 @@ class HandoffManager {
       throw new ToolError('E_ARGS_INVALID', `未找到运行中的 handoff：${runId}`);
     }
     if (run.status !== 'running') return { ok: true, status: run.status };
-    run.status = 'cancelled';
     run.note = '用户取消';
     this.kill(run, 'cancelled');
-    run.finishedAt = new Date().toISOString();
-    run.durationMs = Date.parse(run.finishedAt) - Date.parse(run.startedAt);
-    this.finalize(run);
-    return { ok: true, status: 'cancelled' };
+    return { ok: true, status: run.status };
   }
 }
 

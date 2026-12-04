@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>DSH PRO</title>
+  <link rel="stylesheet" href="panel.css">
+  <script defer src="panel.js"></script>
+</head>
+<body>
+  <button id="dshpro-open" type="button" aria-controls="dshpro-panel" aria-expanded="false">DSH PRO</button>
+  <main id="dshpro-panel" hidden aria-label="DSH PRO 本地任务">
+    <header>
+      <h1>DSH PRO</h1>
+      <button id="dshpro-new" type="button" disabled>新对话</button>
+      <button id="dshpro-close" type="button" aria-label="收起面板">收起</button>
+    </header>
+    <div class="workspace">
+      <label for="dshpro-workspace">工作区</label>
+      <select id="dshpro-workspace" disabled><option value="">连接后选择</option></select>
+    </div>
+    <details id="dshpro-settings">
+      <summary>桥接设置</summary>
+      <form id="dshpro-connect">
+        <label for="dshpro-token">桥接 Token</label>
+        <input id="dshpro-token" type="password" autocomplete="off">
+        <button type="submit">连接</button>
+      </form>
+    </details>
+    <section id="dshpro-messages" aria-label="本地对话" tabindex="0"></section>
+    <p id="dshpro-status" role="status">正在连接本地桥接…</p>
+    <form id="dshpro-compose">
+      <label for="dshpro-task" class="sr-only">本地任务</label>
+      <textarea id="dshpro-task" rows="3" maxlength="16000" placeholder="输入任务。Enter 发送，Shift + Enter 换行" disabled></textarea>
+      <div class="actions">
+        <button id="dshpro-retry" type="button" hidden>确认上次提交</button>
+        <button id="dshpro-stop" type="button" hidden>停止</button>
+        <button id="dshpro-send" type="submit" disabled>发送</button>
+      </div>
+    </form>
+  </main>
+</body>
+</html>

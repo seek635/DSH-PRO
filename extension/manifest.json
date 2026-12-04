@@ -1,18 +1,20 @@
 {
   "manifest_version": 3,
   "name": "DSH PRO",
-  "version": "0.1.0",
-  "description": "DeepSeek 网页版本地工具桥：文件读写/搜索/safe bash/git 查询，并可把计划交给 DeepSeek Harness (dsh headless) 执行。",
-  "permissions": ["storage", "alarms"],
+  "version": "0.3.0",
+  "description": "在 DeepSeek 页面打开本地任务面板，由 DeepSeek Harness 执行，聊天区只显示任务和最终答复。",
+  "permissions": ["storage"],
   "host_permissions": ["http://127.0.0.1:8765/*"],
   "background": { "service_worker": "background.js" },
   "content_scripts": [
     {
       "matches": ["https://chat.deepseek.com/*"],
-      "js": ["selectors.js", "content.js"],
-      "css": ["overlay.css"],
+      "js": ["content.js"],
       "run_at": "document_idle"
     }
+  ],
+  "web_accessible_resources": [
+    { "resources": ["panel.html"], "matches": ["https://chat.deepseek.com/*"] }
   ],
   "icons": {
     "16": "icons/icon16.png",

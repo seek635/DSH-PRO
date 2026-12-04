@@ -12,6 +12,7 @@ const path = require('path');
 const { loadConfig, ToolError, redact, resolveWorkspace } = require('./guard');
 const { TOOL_DEFS, runTool } = require('./tools');
 const { HandoffManager, dshProbe } = require('./handoff');
+const { Conversations } = require('./conversations');
 
 const BRIDGE_DIR = __dirname;
 const AUDIT_FILE = path.join(BRIDGE_DIR, 'audit.jsonl');
@@ -29,6 +30,7 @@ if (!config.token || String(config.token).length < 32) {
 }
 
 const handoff = new HandoffManager(config);
+const conversations = new Conversations(config, handoff);
 const pendingConfirms = new Map(); // confirmToken -> {exp, tool, args, workspace}
 
 // ---------------------------------------------------------------------------
@@ -122,20 +124,25 @@ function authOk(req) {
 // ---------------------------------------------------------------------------
 // 路由
 // ---------------------------------------------------------------------------
-async function handle(req, res, pathname, body) {
+async function handle(req, res, pathname, body, query) {
   switch (pathname) {
     case '/health': {
       const probe = dshProbe(config);
       return {
         ok: true,
         name: 'dsh-pro',
-        version: '0.1.0',
+        version: '0.3.0',
+        capabilities: ['final-only-conversations'],
         allowedRoots: config.allowedRoots,
         dsh: { binFound: probe.binFound, bin: probe.bin, nodeSource: probe.node ? probe.node.source : null },
       };
     }
     case '/tools': {
       return { ok: true, tools: TOOL_DEFS };
+    }
+    case '/conversation': {
+      if (req.method !== 'POST') throw new ToolError('E_ARGS_INVALID', '仅支持 POST');
+      return { ok: true, ...conversations.submit(body || {}) };
     }
     case '/tool': {
       const { tool, args, workspace, confirmToken } = body || {};
@@ -194,6 +201,24 @@ async function handle(req, res, pathname, body) {
       return { ok: true, ...r };
     }
     default:
+      const conversation = pathname.match(/^\/conversation\/([A-Za-z0-9_-]{8,100})(\/cancel)?$/);
+      if (conversation) {
+        const conversationId = conversation[1];
+        if (req.method === 'GET' && !conversation[2]) {
+          return {
+            ok: true,
+            ...conversations.read({
+              conversationId,
+              workspace: query.get('workspace') ?? undefined,
+              requestId: query.get('requestId') ?? undefined,
+            }),
+          };
+        }
+        if (req.method === 'POST' && conversation[2]) {
+          return { ok: true, ...conversations.cancel({ ...body, conversationId }) };
+        }
+        throw new ToolError('E_ARGS_INVALID', '不支持此会话操作');
+      }
       // /handoff/:runId 与 /handoff/:runId/cancel
       const m = pathname.match(/^\/handoff\/([A-Za-z0-9-]+)(\/cancel)?$/);
       if (m) {
@@ -256,7 +281,7 @@ const server = http.createServer(async (req, res) => {
         }
       }
     }
-    const result = await handle(req, res, pathname, body);
+    const result = await handle(req, res, pathname, body, u.searchParams);
     audit({ op: 'http', method: req.method, path: pathname, ms: Date.now() - started, ok: true });
     sendJson(res, 200, result);
   } catch (err) {

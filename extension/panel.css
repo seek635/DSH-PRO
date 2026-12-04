@@ -1,0 +1,94 @@
+:root {
+  color-scheme: light dark;
+  font: 14px/1.5 Inter, "Segoe UI", "Microsoft YaHei", sans-serif;
+  color: light-dark(#191c24, #f0f2f8);
+  --surface: light-dark(#fbfcfe, #171a22);
+  --inset: light-dark(#eef1f7, #222632);
+  --border: light-dark(#d9dfeb, #373e4e);
+  --muted: light-dark(#51596c, #aeb7cc);
+  --accent: light-dark(#244fbc, #adc0ff);
+}
+
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+body { margin: 0; height: 100dvh; }
+
+button, input, select, textarea {
+  font: inherit;
+  color: inherit;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 7px 10px;
+}
+button { cursor: pointer; white-space: nowrap; }
+button:hover:not(:disabled) { background: var(--inset); }
+button:disabled { opacity: .55; cursor: default; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+#dshpro-open {
+  width: calc(100% - 4px);
+  height: 46px;
+  margin: 3px 2px;
+  border-radius: 23px;
+  font-weight: 700;
+  color: white;
+  background: #254db6;
+}
+#dshpro-panel {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  gap: 10px;
+  padding: 12px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  overflow: auto;
+}
+header, .workspace, .actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+h1 { margin: 0 auto 0 0; font-size: 16px; }
+.workspace label { flex: none; }
+select, input, textarea { min-width: 0; width: 100%; }
+summary { color: var(--muted); cursor: pointer; }
+#dshpro-connect {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  gap: 6px;
+  margin-block: 8px 0;
+}
+#dshpro-connect label { grid-column: 1 / -1; }
+#dshpro-messages {
+  flex: 1 1 auto;
+  min-height: 70px;
+  overflow: auto;
+  padding: 0 5px;
+}
+.turn { margin: 12px 0; }
+.task, .answer {
+  padding: 10px 12px;
+  border-radius: 10px;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+  user-select: text;
+}
+.task { margin-inline-start: min(36px, 8vw); background: var(--inset); }
+.answer { margin: 8px 0; border: 1px solid var(--border); }
+#dshpro-status { color: var(--muted); font-size: 13px; margin: 0; }
+textarea { display: block; resize: vertical; min-height: 56px; max-height: 30vh; }
+.actions { justify-content: flex-end; margin-top: 6px; }
+#dshpro-send { color: white; background: #254db6; min-width: 72px; }
+#dshpro-send:hover:not(:disabled), #dshpro-open:hover { background: #193d9d; }
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  clip-path: inset(50%);
+  overflow: hidden;
+  white-space: nowrap;
+}
